@@ -66,6 +66,12 @@ class BiDobotNova5DHConfig(RobotConfig):
     # NRT mode supports 1-100 Hz
     control_frequency: float = 100.0  # Hz
 
+    # Experimental low-latency backend. When enabled, the high-rate arm
+    # ServoJ/ServoP commands and feedback snapshots use the local C++ TCP SDK
+    # binding, while Python keeps the existing setup, safety clipping, gripper,
+    # and camera logic.
+    use_cpp_backend: bool = False
+
     # Connection behavior: if True, move to start positions after connect
     go_to_start: bool = True
 

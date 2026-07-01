@@ -154,6 +154,7 @@ class BiDobotNova5DH(Robot):
         self._right_robot: DobotApiDashboard | None = None
         self._left_feed: DobotApiFeedBack | None = None
         self._right_feed: DobotApiFeedBack | None = None
+        self._cpp_robot = None
 
         self._left_feed_data = _FeedState()
         self._right_feed_data = _FeedState()
@@ -165,6 +166,9 @@ class BiDobotNova5DH(Robot):
 
         self._is_connected = False
         self.rt_moving = False  # for teleop loop compatibility
+        self._cpp_reset_target_left: list[float] | None = None
+        self._cpp_reset_target_right: list[float] | None = None
+        self._cpp_reset_description: str = "reset"
 
         self._left_gripper: DHGripperIntegrated | None = None
         if config.use_left_gripper:
@@ -288,10 +292,14 @@ class BiDobotNova5DH(Robot):
 
     @property
     def is_connected(self) -> bool:
+        arm_backend_connected = (
+            self._cpp_robot is not None and self._cpp_robot.connected()
+            if self.config.use_cpp_backend
+            else self._left_robot is not None and self._right_robot is not None
+        )
         return (
             self._is_connected
-            and self._left_robot is not None
-            and self._right_robot is not None
+            and arm_backend_connected
             and all(cam.is_connected for cam in self.cameras.values())
         )
 
@@ -310,6 +318,23 @@ class BiDobotNova5DH(Robot):
         self.logger.info(
             f"Configuring robot for {self.config.control_mode.value} mode..."
         )
+        if self.config.use_cpp_backend and self._cpp_robot is not None:
+            left_tool = (
+                int(self.config.left_tool_coordinate_index)
+                if self.config.use_tool_coordinate
+                else 0
+            )
+            right_tool = (
+                int(self.config.right_tool_coordinate_index)
+                if self.config.use_tool_coordinate
+                else 0
+            )
+            self._cpp_robot.configure_tool(left_tool, right_tool)
+            self._cpp_robot.configure_speed(int(self.config.start_vel_scale))
+            self.logger.info(
+                f"C++ backend tool coordinates set: left=Tool({left_tool}), right=Tool({right_tool})"
+            )
+            return
         self._configure_tool_coordinates()
 
     def _configure_tool_coordinates(self) -> None:
@@ -590,6 +615,48 @@ class BiDobotNova5DH(Robot):
                 f"{self} already connected, do not run `robot.connect()` twice."
             )
         try:
+            if self.config.use_cpp_backend:
+                from . import dobot_nova5_cpp
+
+                self.logger.info("Connecting experimental C++ Dobot backend...")
+                self._cpp_robot = dobot_nova5_cpp.BiDobotNova5Cpp(
+                    self.config.left_robot_ip,
+                    self.config.right_robot_ip,
+                    self.config.left_dashboardPort,
+                    self.config.left_feedPortFour,
+                    self.config.right_dashboardPort,
+                    self.config.right_feedPortFour,
+                )
+                self._cpp_robot.connect()
+                self._is_connected = True
+                self._cpp_robot.clear_error()
+                self._cpp_robot.enable_robot()
+
+                for cam in self.cameras.values():
+                    cam.connect()
+
+                self.config.go_to_start = (
+                    go_to_start if go_to_start is not None else self.config.go_to_start
+                )
+                if self.config.go_to_start:
+                    self._start_cpp_joint_reset(
+                        self.config.left_start_position_degree,
+                        self.config.right_start_position_degree,
+                        "start position",
+                    )
+                    self._wait_for_cpp_joint_targets()
+                self.configure()
+
+                if self.config.use_left_gripper or self.config.use_right_gripper:
+                    self.logger.warn(
+                        "C++ Dobot backend currently bypasses Python DH gripper Modbus integration; "
+                        "arm teleoperation will run, gripper commands are disabled."
+                    )
+                self._left_gripper_connected = False
+                self._right_gripper_connected = False
+                self.logger.info("✅ BiDobot Nova5 C++ backend connected and ready.")
+                return
+
             self._left_robot, self._left_feed = self._connect_one_arm(
                 "left",
                 self.config.left_robot_ip,
@@ -742,11 +809,17 @@ class BiDobotNova5DH(Robot):
             self.configure()
             self.logger.info("✅ BiDobot Nova5 connected and ready.")
         except Exception:
+            if self._cpp_robot is not None:
+                try:
+                    self._cpp_robot.close()
+                except Exception:
+                    pass
             self._is_connected = False
             self._left_robot = None
             self._right_robot = None
             self._left_feed = None
             self._right_feed = None
+            self._cpp_robot = None
             self._left_gripper_connected = False
             self._right_gripper_connected = False
             raise
@@ -780,6 +853,17 @@ class BiDobotNova5DH(Robot):
                 )
 
     def _go_to_start(self) -> None:
+        if self.config.use_cpp_backend and self._cpp_robot is not None:
+            self.logger.info("Moving both arms to start position via C++ backend...")
+            self._start_cpp_joint_reset(
+                self.config.left_start_position_degree,
+                self.config.right_start_position_degree,
+                "start position",
+            )
+            self._wait_for_cpp_joint_targets()
+            self._initialize_gripper_position()
+            self.logger.info("✅ Both arms commanded to start position.")
+            return
         if (
             not self.is_connected
             or self._left_robot is None
@@ -805,6 +889,17 @@ class BiDobotNova5DH(Robot):
         self.logger.info("✅ Both arms at start position.")
 
     def _go_to_home(self) -> None:
+        if self.config.use_cpp_backend and self._cpp_robot is not None:
+            self.logger.info("Moving both arms to home position via C++ backend...")
+            self._start_cpp_joint_reset(
+                self.config.left_home_point_list,
+                self.config.right_home_point_list,
+                "home position",
+            )
+            self._wait_for_cpp_joint_targets()
+            self._initialize_gripper_position()
+            self.logger.info("✅ Both arms commanded to home position.")
+            return
         if (
             not self.is_connected
             or self._left_robot is None
@@ -832,13 +927,117 @@ class BiDobotNova5DH(Robot):
     def reset_to_initial_position(self) -> None:
         if not self.is_connected:
             raise DeviceNotConnectedError(f"{self} is not connected.")
+        if self.config.use_cpp_backend and self._cpp_robot is not None:
+            if self.config.go_to_start:
+                self._start_cpp_joint_reset(
+                    self.config.left_start_position_degree,
+                    self.config.right_start_position_degree,
+                    "start position",
+                )
+            else:
+                self._start_cpp_joint_reset(
+                    self.config.left_home_point_list,
+                    self.config.right_home_point_list,
+                    "home position",
+                )
+            return
         if self.config.go_to_start:
             self._go_to_start()
         else:
             self._go_to_home()
 
+    def _start_cpp_joint_reset(
+        self,
+        left_target_joint_deg: list[float],
+        right_target_joint_deg: list[float],
+        description: str,
+    ) -> None:
+        if self._cpp_robot is None:
+            raise DeviceNotConnectedError(f"{self} is not connected.")
+        self._cpp_robot.move_j(left_target_joint_deg, right_target_joint_deg)
+        self._cpp_reset_target_left = list(left_target_joint_deg)
+        self._cpp_reset_target_right = list(right_target_joint_deg)
+        self._cpp_reset_description = description
+        self.rt_moving = True
+
+    def _wait_for_cpp_joint_targets(
+        self,
+        tolerance_deg: float = 0.5,
+        timeout_s: float = 60.0,
+    ) -> None:
+        if self._cpp_robot is None:
+            raise DeviceNotConnectedError(f"{self} is not connected.")
+        if self._cpp_reset_target_left is None or self._cpp_reset_target_right is None:
+            return
+
+        targets = {
+            "left": np.asarray(self._cpp_reset_target_left, dtype=np.float64),
+            "right": np.asarray(self._cpp_reset_target_right, dtype=np.float64),
+        }
+        description = self._cpp_reset_description
+        start_time = time.time()
+        last_log_time = 0.0
+        while True:
+            ready, errors = self._poll_cpp_reset_done(targets, description, tolerance_deg)
+            if ready:
+                self._finish_cpp_reset()
+                return
+            now = time.time()
+            if now - start_time > timeout_s:
+                raise TimeoutError(
+                    f"Timed out waiting for C++ backend {description}: "
+                    f"left_error={errors['left']:.3f}deg, right_error={errors['right']:.3f}deg"
+                )
+            if now - last_log_time >= 2.0:
+                self.logger.info(
+                    f"Waiting for C++ backend {description}: "
+                    f"left_error={errors['left']:.2f}deg, right_error={errors['right']:.2f}deg"
+                )
+                last_log_time = now
+            time.sleep(0.05)
+
+    def _poll_cpp_reset_done(
+        self,
+        targets: dict[str, np.ndarray] | None = None,
+        description: str | None = None,
+        tolerance_deg: float = 0.5,
+    ) -> tuple[bool, dict[str, float]]:
+        if self._cpp_robot is None:
+            raise DeviceNotConnectedError(f"{self} is not connected.")
+        if targets is None:
+            if self._cpp_reset_target_left is None or self._cpp_reset_target_right is None:
+                return True, {"left": 0.0, "right": 0.0}
+            targets = {
+                "left": np.asarray(self._cpp_reset_target_left, dtype=np.float64),
+                "right": np.asarray(self._cpp_reset_target_right, dtype=np.float64),
+            }
+        description = description or self._cpp_reset_description
+        state = self._cpp_robot.state()
+        ready = True
+        errors: dict[str, float] = {}
+        for side in ("left", "right"):
+            robot_mode = int(state[side]["robot_mode"])
+            current = np.asarray(state[side]["q_actual"], dtype=np.float64)
+            max_abs_error = float(np.max(np.abs(current - targets[side])))
+            errors[side] = max_abs_error
+            if robot_mode == 9:
+                self.rt_moving = False
+                raise RuntimeError(
+                    f"{side} {description} failed: robot entered error mode."
+                )
+            ready = ready and robot_mode == 5 and max_abs_error <= tolerance_deg
+        return ready, errors
+
+    def _finish_cpp_reset(self) -> None:
+        self.rt_moving = False
+        self._cpp_reset_target_left = None
+        self._cpp_reset_target_right = None
+
     def _read_tcp_pose_quat(self, feed: _FeedState) -> np.ndarray:
-        tcp_pose = np.asarray(feed.tcpPose, dtype=np.float64)
+        return self._read_tcp_pose_quat_from_pose(feed.tcpPose)
+
+    def _read_tcp_pose_quat_from_pose(self, tcp_pose: Any) -> np.ndarray:
+        tcp_pose = np.asarray(tcp_pose, dtype=np.float64)
         pos_m = tcp_pose[:3] / MM_PER_METER
         quat = euler_to_quaternion(
             np.deg2rad(tcp_pose[3]),
@@ -850,6 +1049,41 @@ class BiDobotNova5DH(Robot):
             dtype=np.float32,
         )
 
+    def _joint_target_from_action(
+        self, action: dict[str, Any], keys: tuple[str, ...]
+    ) -> list[float]:
+        return [float(action[k]) for k in keys]
+
+    def _cart_target_from_action(
+        self, action: dict[str, Any], prefix: str, side: str
+    ) -> list[float]:
+        x_m = float(action[f"{prefix}_tcp.x"])
+        y_m = float(action[f"{prefix}_tcp.y"])
+        z_m = float(action[f"{prefix}_tcp.z"])
+        x_m, y_m, z_m = self._clip_workspace_position(
+            side, np.array([x_m, y_m, z_m], dtype=np.float64)
+        )
+        r6d = np.array(
+            [
+                action[f"{prefix}_tcp.r1"],
+                action[f"{prefix}_tcp.r2"],
+                action[f"{prefix}_tcp.r3"],
+                action[f"{prefix}_tcp.r4"],
+                action[f"{prefix}_tcp.r5"],
+                action[f"{prefix}_tcp.r6"],
+            ],
+            dtype=np.float64,
+        )
+        quat = rotation_6d_to_quaternion(r6d)
+        euler = quaternion_to_euler(quat[0], quat[1], quat[2], quat[3])
+        return [
+            x_m * MM_PER_METER,
+            y_m * MM_PER_METER,
+            z_m * MM_PER_METER,
+            float(np.rad2deg(euler[0])),
+            float(np.rad2deg(euler[1])),
+            float(np.rad2deg(euler[2])),
+        ]
     def _read_gripper_pos(self, side: str) -> float:
         if side == "left":
             if self._left_gripper and self.config.use_left_gripper:
@@ -863,6 +1097,15 @@ class BiDobotNova5DH(Robot):
     def get_current_tcp_pose_quat(self) -> tuple[np.ndarray, np.ndarray]:
         if not self.is_connected:
             raise DeviceNotConnectedError(f"{self} is not connected.")
+        if self.config.use_cpp_backend and self._cpp_robot is not None:
+            state = self._cpp_robot.state()
+            left_pose = self._read_tcp_pose_quat_from_pose(state["left"]["tcp_actual"])
+            right_pose = self._read_tcp_pose_quat_from_pose(state["right"]["tcp_actual"])
+            left_gripper = self._read_gripper_pos("left")
+            right_gripper = self._read_gripper_pos("right")
+            left = np.array([*left_pose, left_gripper], dtype=np.float32)
+            right = np.array([*right_pose, right_gripper], dtype=np.float32)
+            return left, right
         left_pose = self._read_tcp_pose_quat(self._left_feed_data)
         right_pose = self._read_tcp_pose_quat(self._right_feed_data)
         left_gripper = self._read_gripper_pos("left")
@@ -876,14 +1119,34 @@ class BiDobotNova5DH(Robot):
             raise DeviceNotConnectedError(f"{self} is not connected.")
         obs_dict: dict[str, Any] = {}
 
+        cpp_state = self._cpp_robot.state() if self.config.use_cpp_backend and self._cpp_robot is not None else None
+        if self.rt_moving and self.config.use_cpp_backend and self._cpp_robot is not None:
+            try:
+                done, _ = self._poll_cpp_reset_done()
+                if done:
+                    self._finish_cpp_reset()
+            except Exception:
+                self.rt_moving = False
+                raise
+
         if self.config.control_mode == ControlMode.JOINT_MOTION:
+            if cpp_state is not None:
+                left_joint = cpp_state["left"]["q_actual"]
+                right_joint = cpp_state["right"]["q_actual"]
+            else:
+                left_joint = self._left_feed_data.qActual
+                right_joint = self._right_feed_data.qActual
             for i, key in enumerate(self._left_joint_pos_keys):
-                obs_dict[key] = self._left_feed_data.qActual[i]
+                obs_dict[key] = left_joint[i]
             for i, key in enumerate(self._right_joint_pos_keys):
-                obs_dict[key] = self._right_feed_data.qActual[i]
+                obs_dict[key] = right_joint[i]
         elif self.config.control_mode == ControlMode.CARTESIAN_MOTION:
-            left_pose = self._left_feed_data.tcpPose
-            right_pose = self._right_feed_data.tcpPose
+            if cpp_state is not None:
+                left_pose = cpp_state["left"]["tcp_actual"]
+                right_pose = cpp_state["right"]["tcp_actual"]
+            else:
+                left_pose = self._left_feed_data.tcpPose
+                right_pose = self._right_feed_data.tcpPose
 
             obs_dict["left_tcp.x"] = left_pose[0] / MM_PER_METER
             obs_dict["left_tcp.y"] = left_pose[1] / MM_PER_METER
@@ -938,7 +1201,7 @@ class BiDobotNova5DH(Robot):
         keys: tuple[str, ...],
         side: str,
     ) -> None:
-        target_pos = [float(action[k]) for k in keys]
+        target_pos = self._joint_target_from_action(action, keys)
         response = robot.ServoJ(
             target_pos[0],
             target_pos[1],
@@ -978,35 +1241,14 @@ class BiDobotNova5DH(Robot):
         prefix: str,
         side: str,
     ) -> None:
-        x_m = float(action[f"{prefix}_tcp.x"])
-        y_m = float(action[f"{prefix}_tcp.y"])
-        z_m = float(action[f"{prefix}_tcp.z"])
-        x_m, y_m, z_m = self._clip_workspace_position(
-            side, np.array([x_m, y_m, z_m], dtype=np.float64)
-        )
-        x_mm = x_m * MM_PER_METER
-        y_mm = y_m * MM_PER_METER
-        z_mm = z_m * MM_PER_METER
-        r6d = np.array(
-            [
-                action[f"{prefix}_tcp.r1"],
-                action[f"{prefix}_tcp.r2"],
-                action[f"{prefix}_tcp.r3"],
-                action[f"{prefix}_tcp.r4"],
-                action[f"{prefix}_tcp.r5"],
-                action[f"{prefix}_tcp.r6"],
-            ],
-            dtype=np.float64,
-        )
-        quat = rotation_6d_to_quaternion(r6d)
-        euler = quaternion_to_euler(quat[0], quat[1], quat[2], quat[3])
+        target = self._cart_target_from_action(action, prefix, side)
         response = robot.ServoP(
-            x_mm,
-            y_mm,
-            z_mm,
-            float(np.rad2deg(euler[0])),
-            float(np.rad2deg(euler[1])),
-            float(np.rad2deg(euler[2])),
+            target[0],
+            target[1],
+            target[2],
+            target[3],
+            target[4],
+            target[5],
         )
         self._raise_if_dobot_error(robot, response, f"{side} ServoP")
 
@@ -1043,11 +1285,36 @@ class BiDobotNova5DH(Robot):
                 )
 
     def send_action(self, action: dict[str, Any]) -> dict[str, Any]:
-        if (
-            not self.is_connected
-            or self._left_robot is None
-            or self._right_robot is None
-        ):
+        if not self.is_connected:
+            raise DeviceNotConnectedError(f"{self} is not connected.")
+
+        if self.config.use_cpp_backend and self._cpp_robot is not None:
+            state = self._cpp_robot.state()
+            if int(state["left"]["robot_mode"]) == 9:
+                raise RuntimeError("Left robot fault detected by C++ backend.")
+            if int(state["right"]["robot_mode"]) == 9:
+                raise RuntimeError("Right robot fault detected by C++ backend.")
+
+            if self.config.control_mode == ControlMode.JOINT_MOTION:
+                self._cpp_robot.servo_j(
+                    self._joint_target_from_action(action, self._left_action_joint_keys),
+                    self._joint_target_from_action(action, self._right_action_joint_keys),
+                    1.0 / self._control_frequency,
+                    self._aheadtime,
+                    self._gain,
+                )
+            elif self.config.control_mode == ControlMode.CARTESIAN_MOTION:
+                self._cpp_robot.servo_p(
+                    self._cart_target_from_action(action, "left", "left"),
+                    self._cart_target_from_action(action, "right", "right"),
+                )
+            else:
+                raise ValueError(f"Unsupported control_mode: {self.config.control_mode}")
+
+            self._send_gripper_action(action)
+            return action
+
+        if self._left_robot is None or self._right_robot is None:
             raise DeviceNotConnectedError(f"{self} is not connected.")
 
         if int(self._left_feed_data.RobotMode) == 9:
@@ -1131,6 +1398,8 @@ class BiDobotNova5DH(Robot):
             if self._right_robot is not None:
                 self._right_robot.Stop()
                 self._right_robot.close()
+            if self._cpp_robot is not None:
+                self._cpp_robot.close()
             if self._left_feed is not None:
                 self._left_feed.close()
             if self._right_feed is not None:
@@ -1145,6 +1414,7 @@ class BiDobotNova5DH(Robot):
             self._right_robot = None
             self._left_feed = None
             self._right_feed = None
+            self._cpp_robot = None
             self._left_gripper = None
             self._right_gripper = None
             self._left_gripper_connected = False

@@ -200,8 +200,8 @@ Example (BiDobot Nova5 DH + BiPico4):
 ```shell
 lerobot-teleoperate \
     --robot.type=bi_dobot_nova5_dh \
-    --robot.left_robot_ip=192.168.5.101 \
-    --robot.right_robot_ip=192.168.5.102 \
+    --robot.left_robot_ip=192.168.111.101 \
+    --robot.right_robot_ip=192.168.111.102 \
     --teleop.type=bi_pico4 \
     --fps=30 \
     --display_data=true
@@ -211,53 +211,18 @@ lerobot-teleoperate \
 
 import time
 import traceback
+from importlib import import_module
 from dataclasses import asdict, dataclass
 from pprint import pformat
+from sys import argv
 from typing import Any
 
 import numpy as np
 import rerun as rr
 
 from lerobot.configs import parser
-from lerobot.robots import (  # noqa: F401
-    Robot,
-    RobotConfig,
-    arx5_follower,
-    bi_arx5,
-    bi_dobot_nova5,
-    bi_dobot_nova5_dh,
-    bi_flexiv_rizon4_rt,
-    dobot_nova5,
-    bi_xense_flare_grippers,
-    dobot_nova5,
-    flexiv_rizon4,
-    flexiv_rizon4_rt,
-    make_robot_from_config,
-    mock_robot,
-    pylibfranka_research3,
-    xense_flare as xense_flare_robot,
-    xense_multisensor,
-    mock_robot,
-    dobot_nova5,
-    xense_multisensor,
-)
-from lerobot.teleoperators import (  # noqa: F401
-    Teleoperator,
-    TeleoperatorConfig,
-    bi_pico4,
-    btgamepad,
-    gamepad,
-    make_teleoperator_from_config,
-    mock_teleop,
-    pico4,
-    pico4_hand,
-    spacemouse,
-    trlc_leader,
-    vive_tracker,
-    xense_flare,
-    trlc_leader,
-    bi_trlc,
-)
+from lerobot.robots import Robot, RobotConfig, make_robot_from_config
+from lerobot.teleoperators import Teleoperator, TeleoperatorConfig, make_teleoperator_from_config
 from lerobot.utils.robot_utils import (
     busy_wait,
     get_logger,
@@ -268,6 +233,67 @@ from lerobot.utils.utils import move_cursor_up
 from lerobot.utils.visualization_utils import init_rerun, log_rerun_data
 
 logger = get_logger("Teleoperate")
+
+
+_ROBOT_CONFIG_MODULES = {
+    "arx5_follower": "lerobot.robots.arx5_follower.config_arx5_follower",
+    "bi_arx5": "lerobot.robots.bi_arx5.config_bi_arx5",
+    "bi_dobot_nova5": "lerobot.robots.bi_dobot_nova5.config_bi_dobot_nova5",
+    "bi_dobot_nova5_dh": "lerobot.robots.bi_dobot_nova5_dh.config_bi_dobot_nova5_dh",
+    "bi_flexiv_rizon4_rt": "lerobot.robots.bi_flexiv_rizon4_rt.config_bi_flexiv_rizon4_rt",
+    "bi_xense_flare_grippers": "lerobot.robots.bi_xense_flare_grippers.config_bi_xense_flare_grippers",
+    "dobot_nova5": "lerobot.robots.dobot_nova5.config_dobot_nova5",
+    "flexiv_rizon4": "lerobot.robots.flexiv_rizon4.config_flexiv_rizon4",
+    "flexiv_rizon4_rt": "lerobot.robots.flexiv_rizon4_rt.config_flexiv_rizon4_rt",
+    "mock_robot": "lerobot.robots.mock_robot",
+    "pylibfranka_research3": "lerobot.robots.pylibfranka_research3.config_pylibfranka_research3",
+    "xense_flare": "lerobot.robots.xense_flare.config_xense_flare",
+    "xense_multisensor": "lerobot.robots.xense_multisensor.config_xense_multisensor",
+}
+
+_TELEOP_CONFIG_MODULES = {
+    "bi_pico4": "lerobot.teleoperators.bi_pico4.config_bi_pico4",
+    "btgamepad": "lerobot.teleoperators.btgamepad.configuration_btgamepad",
+    "gamepad": "lerobot.teleoperators.gamepad.configuration_gamepad",
+    "mock_teleop": "lerobot.teleoperators.mock_teleop",
+    "pico4": "lerobot.teleoperators.pico4.config_pico4",
+    "pico4_hand": "lerobot.teleoperators.pico4_hand.config_pico4_hand",
+    "spacemouse": "lerobot.teleoperators.spacemouse.config_spacemouse",
+    "trlc_leader": "lerobot.teleoperators.trlc_leader.configuration_trlc_leader",
+    "vive_tracker": "lerobot.teleoperators.vive_tracker.config_vive_tracker",
+    "xense_flare": "lerobot.teleoperators.xense_flare.config_xense_flare_teleop",
+    "bi_trlc": "lerobot.teleoperators.bi_trlc.configuration_bi_trlc",
+}
+
+
+def _get_cli_value(name: str) -> str | None:
+    prefix = f"--{name}="
+    for index, arg in enumerate(argv[1:]):
+        if arg.startswith(prefix):
+            return arg[len(prefix) :]
+        if arg == f"--{name}" and index + 2 <= len(argv[1:]):
+            return argv[index + 2]
+    return None
+
+
+def _register_builtin_devices() -> None:
+    """Import requested config modules so optional hardware deps do not block startup."""
+    robot_type = _get_cli_value("robot.type")
+    teleop_type = _get_cli_value("teleop.type")
+    module_paths = []
+
+    if robot_type in _ROBOT_CONFIG_MODULES:
+        module_paths.append(_ROBOT_CONFIG_MODULES[robot_type])
+    else:
+        module_paths.extend(_ROBOT_CONFIG_MODULES.values())
+
+    if teleop_type in _TELEOP_CONFIG_MODULES:
+        module_paths.append(_TELEOP_CONFIG_MODULES[teleop_type])
+    else:
+        module_paths.extend(_TELEOP_CONFIG_MODULES.values())
+
+    for module_path in module_paths:
+        import_module(module_path)
 
 
 def make_default_processors(*args, **kwargs):

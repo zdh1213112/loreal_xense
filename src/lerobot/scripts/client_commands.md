@@ -483,6 +483,20 @@ lerobot-teleoperate \
     --debug_timing=false \
     --dryrun=false
 ```
+## c++
+```bash
+lerobot-teleoperate \
+    --robot.type=bi_dobot_nova5_dh \
+    --robot.use_cpp_backend=true \
+    --robot.use_left_gripper=false \
+    --robot.use_right_gripper=false \
+    --robot.left_robot_ip=192.168.111.101 \
+    --robot.right_robot_ip=192.168.111.102 \
+    --teleop.type=bi_pico4 \
+    --fps=30 \
+    --display_data=true
+```
+
 
 ## BiDobot Nova5 DH + Bi-Pico4 lerobot-record command
 
